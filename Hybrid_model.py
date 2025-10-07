@@ -160,6 +160,3 @@ if __name__ == "__main__":
         chunks_meta = query_chroma(user_query, top_k=30, threshold=0.98)
         answer = generate_hybrid_answer(chunks_meta, user_query)
         print(f"Answer: {answer}")
-
-    # Debug print at the end of the script
-    print("Script finished. Persist directory exists?", os.path.isdir("./chroma_persist"))
