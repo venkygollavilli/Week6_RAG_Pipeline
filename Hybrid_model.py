@@ -161,5 +161,4 @@ if __name__ == "__main__":
         answer = generate_hybrid_answer(chunks_meta, user_query)
         print(f"Answer: {answer}")
 
-    # Debug print at the end of the script
-    print("Script finished. Persist directory exists?", os.path.isdir("./chroma_persist"))
+    
