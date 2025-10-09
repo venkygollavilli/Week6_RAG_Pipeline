@@ -6,12 +6,15 @@ import chromadb
 from chromadb.config import Settings
 from transformers import pipeline
 
-# Initialize models once for speed
+# REVIEW COMMENT: These model initializations should be moved inside functions or use lazy loading
+# Loading these heavy models at module level can cause issues with memory and import times
 qa_pipeline = pipeline("question-answering", model="deepset/roberta-base-squad2", device=-1)
 text2text_pipeline = pipeline("text2text-generation", model="google/flan-t5-base", device=-1)
 
 def extract_text_from_pdf(pdf_path):
     """Extracts text from a PDF and returns it as a string."""
+    # REVIEW COMMENT: PDF text extraction is fragile - PyPDF2 doesn't handle all PDFs well
+    # Also, use proper logging instead of print statements
     try:
         with open(pdf_path, 'rb') as file:
             reader = PyPDF2.PdfReader(file)
@@ -23,16 +26,25 @@ def extract_text_from_pdf(pdf_path):
         print(f"Extracted text from {pdf_path}")
         return text
     except Exception as e:
+        # REVIEW COMMENT: Better error handling needed - this should log the error properly
+        # and potentially try alternative extraction methods
         print(f"Error extracting text: {e}")
         return None
 
 def chunk_text(text, chunk_size=1500, chunk_overlap=600):
     splitter = RecursiveCharacterTextSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
     chunks = splitter.split_text(text)
+    
+    # REVIEW COMMENT: Filter out empty or very short chunks that don't add value
+    # Small chunks (< 50-80 characters) waste storage and processing time
+    # Consider: chunks = [chunk for chunk in chunks if len(chunk.strip()) >= 80]
+    
     print(f"Total chunks created: {len(chunks)}")
     return chunks
 
 def embed_chunks(chunks):
+    # REVIEW COMMENT: Model is being reloaded every time this function is called
+    # This is inefficient - should initialize once and reuse the model instance
     model = SentenceTransformer('all-MiniLM-L6-v2')
     embeddings = model.encode(chunks, show_progress_bar=True)
     print(f"Generated {len(embeddings)} embeddings")
@@ -45,6 +57,9 @@ def add_document_to_chromadb(pdf_path, collection_name="pdf_chunks"):
         return
     chunks = chunk_text(extracted_text)
     embeddings = embed_chunks(chunks)
+    
+    # REVIEW COMMENT: Creating new client instance each time is inefficient
+    # Should initialize client once and reuse it
     client = chromadb.Client(Settings(persist_directory="./chroma_persist"))
     try:
         collection = client.get_collection(collection_name)
@@ -52,12 +67,23 @@ def add_document_to_chromadb(pdf_path, collection_name="pdf_chunks"):
         collection = client.create_collection(name=collection_name)
     existing_ids = collection.get()["ids"]
     start_idx = len(existing_ids)
+    
+    # REVIEW COMMENT: ID generation is fragile - can cause duplicates if chunks are deleted
+    # or if multiple scripts run concurrently. Use UUID instead: import uuid; ids = [uuid.uuid4().hex for _ in chunks]
     ids = [str(start_idx + i) for i in range(len(chunks))]
+    
+    # REVIEW COMMENT: Missing useful metadata like page numbers or text positions
+    # Consider adding page_number, char_start, char_end for better traceability
     metadatas = [{"chunk_id": str(start_idx + i), "source": os.path.basename(pdf_path)} for i in range(len(chunks))]
     collection.add(ids=ids, documents=chunks, embeddings=embeddings.tolist(), metadatas=metadatas)
+    # REVIEW COMMENT: Replace print statements with proper logging
+    # Use Python's logging module for better control over log levels and formatting
     print("Chunks added to collection. Checking if persist directory exists...")
     print("Persist directory absolute path:", os.path.abspath("./chroma_persist"))
     print("Directory exists?", os.path.isdir("./chroma_persist"))
+    
+    # REVIEW COMMENT: Verify that embeddings are stored in correct format (float32)
+    # and that persistence is working correctly
     print(f"Added {len(chunks)} chunks from '{pdf_path}' to collection '{collection_name}'")
 
 def save_chunks_to_file(collection_name="pdf_chunks", output_file="all_chunks.txt"):
@@ -74,6 +100,7 @@ def save_chunks_to_file(collection_name="pdf_chunks", output_file="all_chunks.tx
     print(f"Saved {len(documents)} chunks to '{output_file}'")
 
 def query_chroma(query, collection_name="pdf_chunks", top_k=30, threshold=0.98):
+    # REVIEW COMMENT: Creating client and model instances repeatedly is inefficient
     client = chromadb.Client(Settings(persist_directory="./chroma_persist"))
     collection = client.get_collection(collection_name)
     model = SentenceTransformer('all-MiniLM-L6-v2')
@@ -84,6 +111,11 @@ def query_chroma(query, collection_name="pdf_chunks", top_k=30, threshold=0.98):
     distances = results['distances'][0]
     filtered = []
     for doc, meta, dist in zip(docs, metadatas, distances):
+        # REVIEW COMMENT: CRITICAL - Similarity threshold logic is incorrect!
+        # Using dist < 0.98 doesn't make sense because:
+        # 1. Distance values represent how far apart embeddings are (lower = more similar)
+        # 2. 0.98 is very high for most distance metrics
+        # For cosine distance, use something like 0.3, or switch to similarity and use > 0.75
         if dist < threshold:
             filtered.append((doc, meta, dist))
             print(f"Retrieved chunk from {meta.get('source','unknown')} with distance {dist:.4f}")
@@ -102,6 +134,10 @@ def generate_hybrid_answer(chunks_meta, question):
         output = qa_pipeline(qa_input)
         answer = output.get("answer", "").strip()
         score = output.get("score", 0)
+        
+        # REVIEW COMMENT: QA answer filtering threshold of 0.01 is too lenient
+        # This will accept a lot of low-quality answers. Raise to 0.2 or 0.25
+        # Also consider filtering duplicate answers and expanding the meaningless answer list
         if answer and answer.lower() not in {"i don't know.", "no", "unknown", ""} and score > 0.01:
             extracted_answers.append(f"{answer} (Source: {meta.get('source','unknown')})")
             print(f"Accepted answer (score {score:.4f}): {answer}")
@@ -116,6 +152,10 @@ def generate_hybrid_answer(chunks_meta, question):
         f"Extracted answers:\n{combined_text}\n\n"
         f"Use complete sentences and avoid repetition."
     )
+    
+    # REVIEW COMMENT: Text generation uses randomness (do_sample=True, temperature=0.4)
+    # This makes answers inconsistent across runs. If you want deterministic results,
+    # set do_sample=False, or make the randomness choice explicit and documented
     synth_output = text2text_pipeline(
         prompt,
         max_new_tokens=400,
@@ -142,6 +182,9 @@ if __name__ == "__main__":
     print("All PDFs indexed. Saving chunks to file...")
     save_chunks_to_file(collection_name="pdf_chunks", output_file="all_saved_chunks.txt")
 
+    # REVIEW COMMENT: Command-line interface is clunky - asking for input twice
+    # The code asks once here and then again in the loop. Better to have a single
+    # clean loop that asks for questions and handles 'exit' properly
     print("\nReady for querying. Enter 'exit' to quit.")
     Question = input("\nEnter a question: ").strip()
    
@@ -161,4 +204,18 @@ if __name__ == "__main__":
         answer = generate_hybrid_answer(chunks_meta, user_query)
         print(f"Answer: {answer}")
 
-    
+
+"""
+Use design principles.
+
+Refactor into classes with clear responsibilities:
+- PDFExtractor class (handle PDF text extraction)
+- TextChunker class (handle text splitting and filtering)  
+- EmbeddingService class (initialize model once, reuse)
+- VectorStore class (manage Chroma operations)
+- QAService class (handle Q&A pipeline)
+- RAGSystem class (orchestrate everything)
+- Configuration class (centralize all settings)
+
+Research: Single Responsibility Principle, Dependency Injection, Factory Pattern
+"""
